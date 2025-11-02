@@ -23,7 +23,6 @@ torchrun --nproc_per_node=1 -m open_clip_train.main \
     --lr 5e-6 \
     --wd 0.1 \
     --epochs 300 \
-    --model "ViT-B-32" \
-    --train_num 1
+    --model "hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"
     
 
