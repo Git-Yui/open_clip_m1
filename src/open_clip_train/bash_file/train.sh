@@ -14,11 +14,12 @@ torchrun --nproc_per_node=1 -m open_clip_train.main \
     --report-to tensorboard \
     --save-frequency 1 \
     --dataset-type csv \
+    --bce-loss \
     --csv-separator="," \
-    --train-data ../../../train_data/example/train_data.csv \
-    --val-data ../../../train_data/example/validation_data.csv \
+    --train-data ../../../train_data/multiplecaption_20251102/train_data.csv \
+    --val-data ../../../train_data/multiplecaption_20251102/validation_data.csv \
     --csv-img-key filepath \
-    --csv-caption-key caption \
+    --csv-caption-key captions \
     --warmup 1000 \
     --lr 5e-6 \
     --wd 0.1 \

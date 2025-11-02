@@ -46,6 +46,53 @@ class CsvDataset(Dataset):
         texts = self.tokenize([str(self.captions[idx])])[0]
         return images, texts
 
+# --- 追加：BCE版のCSV Dataset ---
+class CsvDatasetBCE(Dataset):
+    def __init__(self, input_filename, transforms, tokenizer=None):
+        # === CSVの読み込み ===
+        df = pd.read_csv(input_filename)
+        self.image_paths = df["image_path"].tolist()
+        # image_path列以外をすべてラベル（16臓器分）
+        self.labels = df.drop(columns=["image_path"]).values.astype("float32")
+
+        self.transforms = transforms
+        self.tokenizer = tokenizer
+
+        # === キャプション（固定16文） ===
+        self.captions = [
+            "Axial CT image of the skull.",
+            "Axial CT image of the brain.",
+            "Axial CT image of the esophagus.",
+            "Axial CT image of the heart.",
+            "Axial CT image of the right lung.",
+            "Axial CT image of the left lung.",
+            "Axial CT image of the rib.",
+            "Axial CT image of the spine.",
+            "Axial CT image of the liver.",
+            "Axial CT image of the gallbladder.",
+            "Axial CT image of the stomach.",
+            "Axial CT image of the spleen.",
+            "Axial CT image of the right kidney.",
+            "Axial CT image of the left kidney.",
+            "Axial CT image of the right femur.",
+            "Axial CT image of the left femur.",
+        ]
+
+        # === テキストエンコーディング（事前計算して保持） ===
+        if tokenizer is not None:
+            self.tokenized_captions = tokenizer(self.captions)
+        else:
+            self.tokenized_captions = self.captions
+
+    def __len__(self):
+        return len(self.image_paths)
+
+    def __getitem__(self, idx):
+        image = Image.open(self.image_paths[idx]).convert("RGB")
+        image = self.transforms(image)
+        labels = torch.tensor(self.labels[idx], dtype=torch.float32)
+        captions = self.tokenized_captions  # 16固定キャプションを全バッチで共有
+        return image, captions, labels
 
 class SharedEpoch:
     def __init__(self, epoch: int = 0):
@@ -472,6 +519,33 @@ def get_csv_dataset(args, preprocess_fn, is_train, epoch=0, tokenizer=None):
 
     return DataInfo(dataloader, sampler)
 
+# --- 追加　get_csv_dataset_bce---
+def get_csv_dataset_bce(args, preprocess_fn, is_train, epoch=0, tokenizer=None):
+    input_filename = args.train_data if is_train else args.val_data
+    assert input_filename, "train_data or val_data path must be specified"
+
+    dataset = CsvDatasetBCE(input_filename, preprocess_fn, tokenizer=tokenizer)
+    num_samples = len(dataset)
+
+    sampler = DistributedSampler(dataset) if args.distributed and is_train else None
+    shuffle = is_train and sampler is None
+
+    dataloader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=shuffle,
+        num_workers=args.workers,
+        pin_memory=True,
+        sampler=sampler,
+        drop_last=is_train,
+    )
+
+    dataloader.num_samples = num_samples
+    dataloader.num_batches = len(dataloader)
+
+    # DataInfoオブジェクトにして返す（get_csv_datasetと同じ形式）
+    return type("DataInfo", (), {"dataloader": dataloader, "sampler": sampler})
+
 
 class SyntheticDataset(Dataset):
 
@@ -547,18 +621,30 @@ def get_data(args, preprocess_fns, epoch=0, tokenizer=None):
     preprocess_train, preprocess_val = preprocess_fns
     data = {}
 
-    if args.train_data or args.dataset_type == "synthetic":
-        data["train"] = get_dataset_fn(args.train_data, args.dataset_type)(
-            args, preprocess_train, is_train=True, epoch=epoch, tokenizer=tokenizer)
+    # === ↓追加　BCEモードなら get_csv_dataset_bce を呼ぶ ===
+    if getattr(args, "bce-loss", False):
+        if args.train_data:
+            data["train"] = get_csv_dataset_bce(
+                args, preprocess_train, is_train=True, epoch=epoch, tokenizer=tokenizer
+            )
+        if args.val_data:
+            data["val"] = get_csv_dataset_bce(
+                args, preprocess_val, is_train=False, epoch=epoch, tokenizer=tokenizer
+            )
+    else:
+    # === ↑追加=============================================
+        if args.train_data or args.dataset_type == "synthetic":
+            data["train"] = get_dataset_fn(args.train_data, args.dataset_type)(
+                args, preprocess_train, is_train=True, epoch=epoch, tokenizer=tokenizer)
 
-    if args.val_data:
-        data["val"] = get_dataset_fn(args.val_data, args.dataset_type)(
-            args, preprocess_val, is_train=False, tokenizer=tokenizer)
+        if args.val_data:
+            data["val"] = get_dataset_fn(args.val_data, args.dataset_type)(
+                args, preprocess_val, is_train=False, tokenizer=tokenizer)
 
-    if args.imagenet_val is not None:
-        data["imagenet-val"] = get_imagenet(args, preprocess_fns, "val")
+        if args.imagenet_val is not None:
+            data["imagenet-val"] = get_imagenet(args, preprocess_fns, "val")
 
-    if args.imagenet_v2 is not None:
-        data["imagenet-v2"] = get_imagenet(args, preprocess_fns, "v2")
+        if args.imagenet_v2 is not None:
+            data["imagenet-v2"] = get_imagenet(args, preprocess_fns, "v2")
 
     return data

@@ -247,6 +247,185 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
             data_time_m.reset()
     # end for
 
+def train_one_epoch_bce(model, data, loss, epoch, optimizer, scaler, scheduler, dist_model, args, tb_writer=None):
+    device = torch.device(args.device)
+    autocast = get_autocast(args.precision, device_type=device.type)
+    input_dtype = get_input_dtype(args.precision)
+
+    model.train()
+    if args.distill:
+        dist_model.eval()
+
+    data['train'].set_epoch(epoch)
+    dataloader = data['train'].dataloader
+    num_batches_per_epoch = dataloader.num_batches // args.accum_freq
+    sample_digits = math.ceil(math.log(dataloader.num_samples + 1, 10))
+
+    if args.accum_freq > 1:
+        accum_images, accum_captions, accum_labels, accum_features = [], [], [], {}
+
+    losses_m = {}
+    batch_time_m = AverageMeter()
+    data_time_m = AverageMeter()
+    end = time.time()
+
+    for i, batch in enumerate(dataloader):
+        i_accum = i // args.accum_freq
+        step = num_batches_per_epoch * epoch + i_accum
+
+        if not args.skip_scheduler:
+            scheduler(step)
+
+        # --- 変更点: (images, captions, labels) の3要素を受け取る ---
+        images, captions, labels = batch
+        images = images.to(device=device, dtype=input_dtype, non_blocking=True)
+        labels = labels.to(device=device, non_blocking=True)
+        captions = [cap.to(device=device, non_blocking=True) for cap in captions]  # 16文固定のcaption群
+
+        data_time_m.update(time.time() - end)
+        optimizer.zero_grad()
+
+        if args.accum_freq == 1:
+            with autocast():
+                # --- 変更点: model(images, captions) ---
+                model_out = model(images, captions)
+                logit_scale = model_out["logit_scale"]
+
+                # image_features [B, D], text_features [16, D]
+                image_features = model_out["image_features"]
+                text_features = model_out["text_features"]
+
+                # 類似度行列 [B, 16]
+                logits = image_features @ text_features.t()
+                logits = logits * logit_scale.exp()
+
+                # --- BCEWithLogitsLossを使用 ---
+                bce_loss_fn = torch.nn.BCEWithLogitsLoss()
+                total_loss = bce_loss_fn(logits, labels)
+
+                losses = {"loss": total_loss}
+
+            backward(total_loss, scaler)
+
+        else:
+            # === 勾配蓄積時 ===
+            with torch.no_grad():
+                with autocast():
+                    model_out = model(images, captions)
+                    for f in ("logit_scale", "logit_bias"):
+                        model_out.pop(f, None)
+                    for key, val in model_out.items():
+                        if key in accum_features:
+                            accum_features[key].append(val)
+                        else:
+                            accum_features[key] = [val]
+
+                accum_images.append(images)
+                accum_captions.append(captions)
+                accum_labels.append(labels)
+
+            if ((i + 1) % args.accum_freq) > 0:
+                continue
+
+            optimizer.zero_grad()
+            for j in range(args.accum_freq):
+                images = accum_images[j]
+                captions = accum_captions[j]
+                labels = accum_labels[j]
+                with autocast():
+                    model_out = model(images, captions)
+                    logit_scale = model_out["logit_scale"]
+                    image_features = model_out["image_features"]
+                    text_features = model_out["text_features"]
+
+                    logits = image_features @ text_features.t()
+                    logits = logits * logit_scale.exp()
+
+                    bce_loss_fn = torch.nn.BCEWithLogitsLoss()
+                    total_loss = bce_loss_fn(logits, labels)
+                    losses = {"loss": total_loss}
+
+                backward(total_loss, scaler)
+
+        # === optimizer / scaler部は変更なし ===
+        if scaler is not None:
+            if args.horovod:
+                optimizer.synchronize()
+                scaler.unscale_(optimizer)
+                if args.grad_clip_norm is not None:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm, norm_type=2.0)
+                with optimizer.skip_synchronize():
+                    scaler.step(optimizer)
+            else:
+                if args.grad_clip_norm is not None:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm, norm_type=2.0)
+                scaler.step(optimizer)
+            scaler.update()
+        else:
+            if args.grad_clip_norm is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip_norm, norm_type=2.0)
+            optimizer.step()
+
+        if args.accum_freq > 1:
+            accum_images, accum_captions, accum_labels, accum_features = [], [], [], {}
+
+        with torch.no_grad():
+            unwrap_model(model).logit_scale.clamp_(0, math.log(100))
+
+        batch_time_m.update(time.time() - end)
+        end = time.time()
+        batch_count = i_accum + 1
+
+        # === ロギング部もそのまま維持 ===
+        if is_master(args) and (i_accum % args.log_every_n_steps == 0 or batch_count == num_batches_per_epoch):
+            batch_size = len(images)
+            num_samples = batch_count * batch_size * args.accum_freq * args.world_size
+            samples_per_epoch = dataloader.num_samples
+            percent_complete = 100.0 * batch_count / num_batches_per_epoch
+
+            for key, val in losses.items():
+                if key not in losses_m:
+                    losses_m[key] = AverageMeter()
+                losses_m[key].update(val.item(), batch_size)
+
+            logit_scale_scalar = logit_scale.item()
+            loss_log = " ".join(
+                [f"{loss_name.capitalize()}: {loss_m.val:#.5g} ({loss_m.avg:#.5g})" for loss_name, loss_m in losses_m.items()]
+            )
+            samples_per_second = args.accum_freq * args.batch_size * args.world_size / batch_time_m.val
+            samples_per_second_per_gpu = args.accum_freq * args.batch_size / batch_time_m.val
+
+            logging.info(
+                f"Train BCE Epoch: {epoch} [{num_samples:>{sample_digits}}/{samples_per_epoch} ({percent_complete:.0f}%)] "
+                f"Data (t): {data_time_m.avg:.3f} "
+                f"Batch (t): {batch_time_m.avg:.3f}, {samples_per_second:#g}/s, {samples_per_second_per_gpu:#g}/s/gpu "
+                f"LR: {optimizer.param_groups[0]['lr']:5f} "
+                f"Logit Scale: {logit_scale_scalar:.3f} " + loss_log
+            )
+
+            log_data = {
+                "data_time": data_time_m.val,
+                "batch_time": batch_time_m.val,
+                "samples_per_second": samples_per_second,
+                "samples_per_second_per_gpu": samples_per_second_per_gpu,
+                "scale": logit_scale_scalar,
+                "lr": optimizer.param_groups[0]["lr"]
+            }
+            log_data.update({name: val.val for name, val in losses_m.items()})
+            log_data = {"train/" + name: val for name, val in log_data.items()}
+
+            if tb_writer is not None:
+                for name, val in log_data.items():
+                    tb_writer.add_scalar(name, val, step)
+            if args.wandb:
+                assert wandb is not None, 'Please install wandb.'
+                log_data['step'] = step
+                wandb.log(log_data, step=step)
+
+            batch_time_m.reset()
+            data_time_m.reset()
+
 
 def evaluate(model, data, epoch, args, tb_writer=None, tokenizer=None):
     metrics = {}
@@ -356,6 +535,93 @@ def evaluate(model, data, epoch, args, tb_writer=None, tokenizer=None):
 
     return metrics
 
+def evaluate_bce(model, data, epoch, args, tb_writer=None, tokenizer=None):
+    metrics = {}
+    if not is_master(args):
+        return metrics
+
+    device = torch.device(args.device)
+    model.eval()
+
+    autocast = get_autocast(args.precision, device_type=device.type)
+    input_dtype = get_input_dtype(args.precision)
+
+    if 'val' in data:
+        dataloader = data['val'].dataloader
+        num_samples = 0
+        cumulative_loss = 0.0
+        all_labels = []
+        all_preds = []
+
+        with torch.inference_mode():
+            for i, batch in enumerate(dataloader):
+                images, captions, labels = batch
+                images = images.to(device=device, dtype=input_dtype, non_blocking=True)
+                labels = labels.to(device=device, non_blocking=True)
+
+                with autocast():
+                    model_out = model(images, captions)  # キャプションと画像をモデルに渡す
+                    image_features = model_out["image_features"]
+                    text_features = model_out["text_features"]
+                    logit_scale = model_out["logit_scale"].exp()
+
+                    # 画像特徴量とテキスト特徴量の対応付け
+                    logits = image_features @ text_features.t() * logit_scale
+
+                    # BCE損失
+                    bce_loss_fn = torch.nn.BCEWithLogitsLoss()
+                    loss = bce_loss_fn(logits, labels)  # BCE損失計算
+
+                cumulative_loss += loss.item() * images.size(0)
+                num_samples += images.size(0)
+
+                # 結果を保存
+                preds = torch.sigmoid(logits).detach().cpu().numpy()  # logitsをsigmoidで変換して予測
+                all_labels.append(labels.detach().cpu().numpy())
+                all_preds.append(preds)
+
+                if is_master(args) and (i % 100) == 0:
+                    logging.info(
+                        f"Eval BCE Epoch {epoch} [{num_samples}/{dataloader.num_samples}]  Loss: {cumulative_loss/num_samples:.6f}"
+                    )
+
+            # 評価結果の計算
+            all_labels = np.concatenate(all_labels, axis=0)
+            all_preds = np.concatenate(all_preds, axis=0)
+
+            # AUCを計算（複数の臓器に対して）
+            try:
+                from sklearn.metrics import roc_auc_score
+                auc_macro = roc_auc_score(all_labels, all_preds, average="macro", multi_class="ovr")
+                auc_micro = roc_auc_score(all_labels, all_preds, average="micro", multi_class="ovr")
+            except ValueError:
+                auc_macro = auc_micro = float("nan")
+
+            avg_loss = cumulative_loss / num_samples
+            metrics = {
+                "bce_val_loss": avg_loss,
+                "auc_macro": auc_macro,
+                "auc_micro": auc_micro,
+                "epoch": epoch,
+                "num_samples": num_samples
+            }
+
+            logging.info(f"[Eval BCE] Epoch {epoch}: loss={avg_loss:.4f}, AUC_macro={auc_macro:.4f}, AUC_micro={auc_micro:.4f}")
+
+    if not metrics:
+        return metrics
+
+    log_data = {"val/" + k: v for k, v in metrics.items()}
+    if tb_writer is not None:
+        for name, val in log_data.items():
+            tb_writer.add_scalar(name, val, epoch)
+
+    if args.wandb:
+        assert wandb is not None, 'Please install wandb.'
+        log_data["epoch"] = epoch
+        wandb.log(log_data)
+
+    return metrics
 
 def get_clip_metrics(image_features, text_features, logit_scale):
     metrics = {}

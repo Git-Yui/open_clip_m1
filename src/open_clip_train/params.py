@@ -25,6 +25,15 @@ class ParseKwargs(argparse.Action):
 
 def parse_args(args):
     parser = argparse.ArgumentParser()
+
+    #追加
+    parser.add_argument(
+        "--bce-loss",
+        default=False,
+        action="store_true", 
+        help="Use BCE loss for training"
+    )
+
     parser.add_argument(
         "--train-data",
         type=str,
@@ -480,7 +489,7 @@ def parse_args(args):
         help='A string to specify a specific distributed loss implementation.'
     )
 
-    args = parser.parse_args(args)
+    args = parser.parse_args()
 
     if 'timm' not in args.opt:
         # set default opt params based on model name (only if timm optimizer not used)

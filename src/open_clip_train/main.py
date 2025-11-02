@@ -34,7 +34,7 @@ from open_clip_train.distributed import is_master, init_distributed_device, broa
 from open_clip_train.logger import setup_logging
 from open_clip_train.params import parse_args
 from open_clip_train.scheduler import cosine_lr, const_lr, const_lr_cooldown
-from open_clip_train.train import train_one_epoch, evaluate
+from open_clip_train.train import train_one_epoch, train_one_epoch_bce, evaluate, evaluate_bce
 from open_clip_train.file_utils import pt_load, check_exists, start_sync_process, remote_sync
 
 
@@ -480,11 +480,19 @@ def main(args):
         if is_master(args):
             logging.info(f'Start epoch {epoch}')
 
-        train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist_model, args, tb_writer=writer)
+        if getattr(args, "bce-loss", False):
+            # BCEモード（マルチラベル学習）
+            train_one_epoch_bce(model, data, None, epoch, optimizer, scaler, scheduler, dist_model, args, tb_writer=writer)
+        else:
+            # 通常のCLIP対比学習
+            train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist_model, args, tb_writer=writer)
         completed_epoch = epoch + 1
 
         if any(v in data for v in ('val', 'imagenet-val', 'imagenet-v2')):
-            evaluate(model, data, completed_epoch, args, tb_writer=writer, tokenizer=tokenizer)
+            if getattr(args, "bce-loss", False):
+                evaluate_bce(model, data, completed_epoch, args, tb_writer=writer, tokenizer=tokenizer)
+            else:
+                evaluate(model, data, completed_epoch, args, tb_writer=writer, tokenizer=tokenizer)
 
         # Saving checkpoints.
         if args.save_logs:
