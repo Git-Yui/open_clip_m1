@@ -151,3 +151,14 @@ core.*
 
 # Allow
 !src/evaluation/misc/results_dbs/*
+
+# 2025/11/02追記
+# --- Custom additions for open_clip_m1 project ---
+outputs/
+checkpoints/
+tensorboard/
+train_data/
+!train_data/example/*.csv   # ← small sample CSVは追跡する場合
+**/train_*.log
+*.pt
+*.pth
